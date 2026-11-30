@@ -7,7 +7,12 @@
 * 两路共享暂存：一行若同时命中 errors 与 slow，只存一份正文（StagedLine），
   用 refs 记录还有哪些流在等它；按原始行字节数（不含换行符）计入 staged_bytes。
 * 已发未确认的行仍计入暂存：确认(ack)或取消(cancel)时才从 refs 移除，
-  refs 空了就释放正文、扣减字节。
+  refs 空了就释放正文、扣减字节；另一路还在等的正文继续保留，字节仍只算一份。
+* 乱序确认即回收：每路只保留 backlog（已命中待发出的行号）和 pages
+  （已发未确认的页记录）。确认任意一页——即使前面的页还没确认——立即删除
+  该页记录，其行号随之回收；每路保留的记录量只随待发和待确认的内容变化。
+* 页号不复用：页号从 1 严格递增，已确认页的记录已删除，故重取/再确认时
+  页号 < next_page_no 即已确认（409），否则从未发出（404），无需额外登记。
 * 预读一行：扫描器允许把下一行先读进 lookahead（不计入暂存），
   放不下就暂停，返回该行的行号和当前暂存字节数。
 * 背压：staged_bytes + 下一行字节 > max_pending_bytes 时暂停扫描；
@@ -71,20 +76,28 @@ class StagedLine:
 class Page:
     page_no: int
     line_nos: list[int]
-    confirmed: bool = False
 
 
 @dataclass
 class StreamState:
+    """一路流的分页状态；只保留待发与待确认的记录。
+
+    backlog  已命中但还没发出的行号（递增），确认与之无关；
+    pages    已发出但还没确认的页记录，确认即删，行号随之回收；
+    total_*  累计计数，只增不减，供状态查询。
+    """
+
     name: str
-    matched: list[int] = field(default_factory=list)  # 命中的行号，递增
-    delivered: int = 0  # matched 中已发出（含未确认）的条数
+    backlog: list[int] = field(default_factory=list)
     pages: dict[int, Page] = field(default_factory=dict)
     next_page_no: int = 1
     cancelled: bool = False
+    total_matched: int = 0  # 累计命中条数
+    total_delivered: int = 0  # 累计发出条数（含未确认）
 
-    def undelivered(self) -> list[int]:
-        return self.matched[self.delivered:]
+    def kept_line_nos(self) -> int:
+        """实际保留的行号数 = 待发（backlog）+ 待确认（各未确认页的行号）。"""
+        return len(self.backlog) + sum(len(p.line_nos) for p in self.pages.values())
 
 
 class Session:
@@ -187,16 +200,21 @@ class Session:
         self.lines[no] = StagedLine(no, body, set(matched))
         self.staged_bytes += size
         for name in matched:
-            self.streams[name].matched.append(no)
+            st = self.streams[name]
+            st.backlog.append(no)
+            st.total_matched += 1
 
     def _scan_for(self, stream: str, need: int) -> None:
-        """为某一路扫描，直到凑够 need 条未交付、或暂停、或 EOF。"""
+        """为某一路扫描，直到待发凑够 need 条、或暂停、或 EOF。
+
+        待发已够一页时一行都不多扫，取页只处理本页所需记录。
+        """
         # 确认/取消可能已释放空间：清掉暂停标志重试，
         # 若空间仍不够，_step 会立刻再次暂停，行为幂等。
         self.paused = False
         self.pause_line_no = None
         st = self.streams[stream]
-        while not self.eof and not self.paused and len(st.undelivered()) < need:
+        while not self.eof and not self.paused and len(st.backlog) < need:
             self._step()
 
     # ------------------------------------------------------------------
@@ -239,42 +257,49 @@ class Session:
             raise StreamCancelled(f"stream {stream!r} has been cancelled")
         need = self.page_size if limit is None else max(1, min(limit, self.page_size))
         self._scan_for(stream, need)
-        take = st.undelivered()[:need]
+        take = st.backlog[:need]  # 只取本页所需，多出的待发留给下一页
         rows = [self._row(no) for no in take]
         page_no: int | None = None
         if take:
+            del st.backlog[: len(take)]
             page_no = st.next_page_no
             st.next_page_no += 1
             st.pages[page_no] = Page(page_no, list(take))
-            st.delivered += len(take)
+            st.total_delivered += len(take)
         return self._payload(st, page_no, rows, need)
+
+    def _page_or_raise(self, st: StreamState, stream: str, page_no: int) -> Page:
+        """取出未确认页；已确认回收的报 409，从未发出的报 404。
+
+        页号从 1 严格递增且不复用：凡 < next_page_no 的页号都发出过，
+        不在未确认页里即已确认回收，无需额外登记已确认页号。
+        """
+        page = st.pages.get(page_no)
+        if page is None:
+            if 1 <= page_no < st.next_page_no:
+                raise PageAlreadyConfirmed(
+                    f"page {page_no} of stream {stream!r} already confirmed and released"
+                )
+            raise PageNotFound(f"stream {stream!r} has no page {page_no}")
+        return page
 
     def get_page(self, stream: str, page_no: int) -> dict:
         """按原页号重取未确认的页。"""
         st = self._stream(stream)
-        page = st.pages.get(page_no)
-        if page is None:
-            raise PageNotFound(f"stream {stream!r} has no page {page_no}")
-        if page.confirmed:
-            raise PageAlreadyConfirmed(
-                f"page {page_no} of stream {stream!r} already confirmed and released"
-            )
+        page = self._page_or_raise(st, stream, page_no)
         rows = [self._row(no) for no in page.line_nos]
         payload = self._payload(st, page_no, rows, self.page_size)
         payload["refetch"] = True
         return payload
 
     def ack_page(self, stream: str, page_no: int) -> dict:
-        """确认一页：释放该页中不再有人等的正文。"""
+        """确认一页：回收该路的页记录与行号，释放其中无人再等的正文。
+
+        允许乱序：确认后面的页不影响前面未确认的页。
+        """
         st = self._stream(stream)
-        page = st.pages.get(page_no)
-        if page is None:
-            raise PageNotFound(f"stream {stream!r} has no page {page_no}")
-        if page.confirmed:
-            raise PageAlreadyConfirmed(
-                f"page {page_no} of stream {stream!r} already confirmed"
-            )
-        page.confirmed = True
+        page = self._page_or_raise(st, stream, page_no)
+        del st.pages[page_no]  # 页记录与行号立即回收
         for no in page.line_nos:
             self._release(stream, no)
         return self.status()
@@ -284,8 +309,13 @@ class Session:
         st = self._stream(stream)
         if not st.cancelled:
             st.cancelled = True
-            for no in st.matched:
+            for no in st.backlog:
                 self._release(stream, no)
+            st.backlog.clear()
+            for page in st.pages.values():
+                for no in page.line_nos:
+                    self._release(stream, no)
+            st.pages.clear()
         return self.status()
 
     def _release(self, stream: str, line_no: int) -> None:
@@ -323,11 +353,13 @@ class Session:
             "streams": {
                 name: {
                     "cancelled": st.cancelled,
-                    "matched": len(st.matched),
-                    "delivered": st.delivered,
-                    "unconfirmed_pages": [
-                        p.page_no for p in st.pages.values() if not p.confirmed
-                    ],
+                    # 累计值：只增不减
+                    "matched": st.total_matched,
+                    "delivered": st.total_delivered,
+                    # 实际保留：只随待发与待确认变化
+                    "kept_line_nos": st.kept_line_nos(),
+                    "kept_pages": len(st.pages),
+                    "unconfirmed_pages": sorted(st.pages),
                 }
                 for name, st in self.streams.items()
             },

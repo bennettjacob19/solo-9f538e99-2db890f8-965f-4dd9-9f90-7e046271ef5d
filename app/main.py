@@ -99,7 +99,7 @@ def next_page(
 
 @app.get("/sessions/{sid}/streams/{stream}/pages/{page_no}", tags=["pages"])
 def refetch_page(sid: str, stream: str, page_no: int):
-    """按原页号重取未确认的页。"""
+    """按原页号重取未确认的页；已确认 409，从未发出 404。"""
     sess = _get(sid)
     with sess.lock:
         return sess.get_page(stream, page_no)
@@ -107,7 +107,7 @@ def refetch_page(sid: str, stream: str, page_no: int):
 
 @app.post("/sessions/{sid}/streams/{stream}/pages/{page_no}/ack", tags=["pages"])
 def ack_page(sid: str, stream: str, page_no: int):
-    """确认一页：释放该页中无人再等的正文，空间够了后续取页会接着扫。"""
+    """确认一页：回收该路的页记录与行号，释放无人再等的正文；可乱序确认。"""
     sess = _get(sid)
     with sess.lock:
         return sess.ack_page(stream, page_no)

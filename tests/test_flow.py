@@ -1,4 +1,5 @@
-"""端到端流程测试：两路命中同一行、暂停/续扫、停读短页、重取、单次解压。"""
+"""端到端流程测试：两路命中同一行、暂停/续扫、停读短页、重取、单次解压、
+乱序确认回收、共享正文保留、取页只处理本页所需。"""
 import gzip
 import io
 import json
@@ -238,3 +239,139 @@ def test_docs_and_openapi():
     assert client.get("/docs").status_code == 200
     spec = client.get("/openapi.json").json()
     assert "/sessions" in spec["paths"]
+
+
+# ---------------------------------------------------------------------------
+# 乱序确认：先确认后面的页，该路行号与页记录立即回收，前面的页留给下一班
+# ---------------------------------------------------------------------------
+def test_out_of_order_ack_reclaims_immediately():
+    lines = [{"level": "ERROR", "msg": f"e{i}", "duration_ms": 1} for i in range(6)]
+    sid = upload(make_gz(lines), page_size=2)["session_id"]
+
+    p1 = next_page(sid, "errors")["page_no"]  # 行 1,2
+    p2 = next_page(sid, "errors")["page_no"]  # 行 3,4
+    p3 = next_page(sid, "errors")["page_no"]  # 行 5,6
+    assert (p1, p2, p3) == (1, 2, 3)
+
+    st = client.get(f"/sessions/{sid}").json()["streams"]["errors"]
+    assert st["matched"] == 6 and st["delivered"] == 6  # 累计命中 / 已发
+    assert st["kept_line_nos"] == 6 and st["kept_pages"] == 3  # 实际保留
+
+    # 先确认第 3 页（第 1 页留给下一班）：页 3 记录与行号 5,6 立即回收
+    r = client.post(f"/sessions/{sid}/streams/errors/pages/{p3}/ack").json()
+    st = r["streams"]["errors"]
+    assert st["kept_pages"] == 2 and st["kept_line_nos"] == 4
+    assert st["unconfirmed_pages"] == [1, 2]
+    assert st["matched"] == 6 and st["delivered"] == 6  # 累计值不动
+
+    # 已确认的页：重取 409、再确认 409；从未发出的页 404
+    assert client.get(f"/sessions/{sid}/streams/errors/pages/{p3}").status_code == 409
+    assert client.post(f"/sessions/{sid}/streams/errors/pages/{p3}/ack").status_code == 409
+    assert client.get(f"/sessions/{sid}/streams/errors/pages/4").status_code == 404
+    assert client.post(f"/sessions/{sid}/streams/errors/pages/4/ack").status_code == 404
+
+    # 前面未确认的页不受影响：页 1、2 仍可按原页号重取
+    again = client.get(f"/sessions/{sid}/streams/errors/pages/{p1}").json()
+    assert [row["line_no"] for row in again["rows"]] == [1, 2]
+
+    # 再确认第 1 页：只回收页 1 的行号，页 2 仍保留
+    r = client.post(f"/sessions/{sid}/streams/errors/pages/{p1}/ack").json()
+    st = r["streams"]["errors"]
+    assert st["kept_pages"] == 1 and st["kept_line_nos"] == 2
+    assert st["unconfirmed_pages"] == [2]
+    assert client.get(f"/sessions/{sid}/streams/errors/pages/{p1}").status_code == 409
+
+    # 确认最后一页：该路不再保留任何行号与页记录，累计值仍在
+    r = client.post(f"/sessions/{sid}/streams/errors/pages/{p2}/ack").json()
+    st = r["streams"]["errors"]
+    assert st["kept_pages"] == 0 and st["kept_line_nos"] == 0
+    assert st["matched"] == 6 and st["delivered"] == 6
+    client.delete(f"/sessions/{sid}")
+
+
+# ---------------------------------------------------------------------------
+# 两路共用正文：一路确认后另一路还在等的正文保留，暂存字节仍只算一份
+# ---------------------------------------------------------------------------
+def test_shared_body_survives_other_stream_ack():
+    lines = [
+        {"level": "ERROR", "msg": "alpha", "duration_ms": 1500},  # 1 两路命中
+        {"level": "ERROR", "msg": "beta", "duration_ms": 2500},   # 2 两路命中
+        {"level": "ERROR", "msg": "gamma", "duration_ms": 5},     # 3 仅 errors
+    ]
+    sizes = [line_size(x) for x in lines]
+    sid = upload(make_gz(lines), page_size=2)["session_id"]
+
+    pe1 = next_page(sid, "errors")["page_no"]  # 行 1,2
+    pe2 = next_page(sid, "errors")["page_no"]  # 行 3
+    ps1 = next_page(sid, "slow")["page_no"]    # 行 1,2（与 errors 共享正文）
+
+    st = client.get(f"/sessions/{sid}").json()
+    assert st["staged_bytes"] == sum(sizes)  # 共享行只存一份、只计一次
+    refs = {l["line_no"]: l["refs"] for l in st["staged_lines"]}
+    assert refs[1] == ["errors", "slow"] and refs[2] == ["errors", "slow"]
+
+    # errors 乱序确认第 2 页（行 3 仅 errors 在等）：正文释放、字节扣减
+    r = client.post(f"/sessions/{sid}/streams/errors/pages/{pe2}/ack").json()
+    assert r["staged_bytes"] == sizes[0] + sizes[1]
+
+    # errors 再确认第 1 页（行 1,2 与 slow 共享）：slow 还在等，
+    # 正文保留、字节不减；errors 路自己的行号与页记录已全部回收
+    r = client.post(f"/sessions/{sid}/streams/errors/pages/{pe1}/ack").json()
+    assert r["staged_bytes"] == sizes[0] + sizes[1]
+    refs = {l["line_no"]: l["refs"] for l in r["staged_lines"]}
+    assert refs == {1: ["slow"], 2: ["slow"]}
+    assert r["streams"]["errors"]["kept_line_nos"] == 0
+    assert r["streams"]["errors"]["kept_pages"] == 0
+
+    # slow 仍可按原页号重取行 1,2，正文完整
+    again = client.get(f"/sessions/{sid}/streams/slow/pages/{ps1}").json()
+    assert [row["line_no"] for row in again["rows"]] == [1, 2]
+    assert again["rows"][0]["body"]["msg"] == "alpha"
+
+    # slow 确认后正文才释放，字节归零
+    r = client.post(f"/sessions/{sid}/streams/slow/pages/{ps1}/ack").json()
+    assert r["staged_bytes"] == 0
+    assert r["staged_lines"] == []
+    client.delete(f"/sessions/{sid}")
+
+
+# ---------------------------------------------------------------------------
+# 取页只处理本页所需：待发已够一页时不再碰源文件
+# ---------------------------------------------------------------------------
+def test_next_page_only_scans_what_the_page_needs():
+    # 4 行全部同时命中两路
+    lines = [
+        {"level": "ERROR", "msg": f"m{i}", "duration_ms": 1500} for i in range(4)
+    ]
+    sid = upload(make_gz(lines), page_size=2)["session_id"]
+
+    # errors 取第 1 页：恰好扫 2 行，一行不多
+    r = next_page(sid, "errors")
+    assert [row["line_no"] for row in r["rows"]] == [1, 2]
+    assert client.get(f"/sessions/{sid}").json()["lines_scanned"] == 2
+
+    # errors 扫描的副作用已把行 1,2 放进 slow 待发：slow 取页零扫描
+    st = client.get(f"/sessions/{sid}").json()["streams"]["slow"]
+    assert st["kept_line_nos"] == 2 and st["kept_pages"] == 0  # 全部在待发
+    r = next_page(sid, "slow")
+    assert [row["line_no"] for row in r["rows"]] == [1, 2]
+    assert client.get(f"/sessions/{sid}").json()["lines_scanned"] == 2  # 没动
+    st = client.get(f"/sessions/{sid}").json()["streams"]["slow"]
+    assert st["kept_line_nos"] == 2 and st["kept_pages"] == 1  # 转为待确认
+
+    # errors 取第 2 页：再扫 2 行到 EOF，正好本页所需
+    r = next_page(sid, "errors")
+    assert [row["line_no"] for row in r["rows"]] == [3, 4]
+    assert client.get(f"/sessions/{sid}").json()["lines_scanned"] == 4
+    client.delete(f"/sessions/{sid}")
+
+
+def test_refetch_after_cancel_is_409_not_500():
+    """停读后页记录已回收：重取按 409 处理（旧实现会 KeyError 成 500）。"""
+    lines = [{"level": "ERROR", "msg": "x", "duration_ms": 1500}]
+    sid = upload(make_gz(lines), page_size=2)["session_id"]
+    p1 = next_page(sid, "errors")["page_no"]
+    client.post(f"/sessions/{sid}/streams/errors/cancel")
+    assert client.get(f"/sessions/{sid}/streams/errors/pages/{p1}").status_code == 409
+    assert client.post(f"/sessions/{sid}/streams/errors/pages/{p1}/ack").status_code == 409
+    client.delete(f"/sessions/{sid}")
