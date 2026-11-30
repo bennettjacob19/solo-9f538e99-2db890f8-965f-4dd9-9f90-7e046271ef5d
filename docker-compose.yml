@@ -1,0 +1,12 @@
+services:
+  log-pager:
+    build: .
+    image: log-pager:local
+    ports:
+      - "8000:8000"
+    volumes:
+      - log-pager-data:/srv/data
+    restart: unless-stopped
+
+volumes:
+  log-pager-data:
